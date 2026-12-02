@@ -16,4 +16,7 @@ urlpatterns = [
 
     path('messages/', views.ChatMessagesView.as_view()),
     path('stream/', views.StreamChatView.as_view()),
+
+    path('download/<uuid:message_id>/', views.DownloadFile.as_view()),
+    path('attachments/<uuid:attachment_id>/download/', views.DownloadAttachmentView.as_view())
 ]

@@ -1,6 +1,7 @@
 import httpx
 from bs4 import BeautifulSoup
 from duckduckgo_search import DDGS
+# from ddgs import DDGS
 
 
 def scrape_url(url: str, max_chars: int = 4000) -> str:

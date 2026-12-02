@@ -2,10 +2,14 @@ from pathlib import Path
 from django.conf import settings
 from django.http import FileResponse, Http404
 from django.views.decorators.http import require_GET
+from rest_framework.decorators import api_view
+from rest_framework import response
 
-EXPORT_DIR = (Path(settings.MEDIA_ROOT) / "agent_exports").resolve()
+# EXPORT_DIR = (Path(settings.MEDIA_ROOT) / "agent_exports").resolve()
+EXPORT_DIR = (Path(settings.MEDIA_ROOT) / "chat").resolve()
 
-@require_GET
+# @require_GET
+@api_view(['GET'])
 def download_agent_document(request, filename: str):
     file_path = (EXPORT_DIR / filename).resolve()
 

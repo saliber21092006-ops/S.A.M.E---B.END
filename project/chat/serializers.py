@@ -15,14 +15,15 @@ class MessageAttachmentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = MessageAttachment
-        fields = ['id', 'original_name', 'file', 'url', 'file_size', 'mime_type', 'attachment_type', 'uploaded_at']
-        read_only_fields = ["id", "file_size", "uploaded_at"]
+        fields = ['id', 'original_name', 'file', 'url', 'size', 'mime_type', 'attachment_type', 'uploaded_at']
+        read_only_fields = ["id", "size", "uploaded_at"]
 
     def get_url(self, obj):
         if not obj.file:
             return None
         request = self.context.get("request")
-        url = obj.file.url
+        # url = obj.file.url
+        url = f"/api/chat/attachments/{obj.id}/download/"
 
         if request:
             return request.build_absolute_uri(url)

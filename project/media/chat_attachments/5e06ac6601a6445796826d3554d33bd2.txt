@@ -1,0 +1,340 @@
+ai-chat.svelte.js file in lib dir:
+
+/**
+ * Chat state for an AI assistant UI.
+ *
+ * Talks to a streaming endpoint (default: POST /api/chat/stream/) that accepts
+ *   { messages: [{ role: 'user' | 'assistant', content: string }, ...] }
+ * and responds with the reply as a plain-text stream. See src/routes/api/chat/+server.js.
+ */
+
+import { apiFetcher } from "#lib/api.js";
+// import { _ApiFetcher } from "../../routes/chat/+page";
+
+export class AIChatStore {
+	/** @type {{ id: string, role: 'user' | 'assistant', content: string }[]} */
+	messages = $state([]);
+	streaming = $state(false);
+	/** @type {string | null} */
+	error = $state(null);
+
+	#endpoint;
+	/** @type {AbortController | null} */
+	#controller = null;
+
+	/** @param {{ endpoint?: string }} [options] */
+	constructor({ endpoint = 'http://127.0.0.1:8000/api/chat/stream/' } = {}) {
+		this.#endpoint = endpoint;
+
+		// this.loadDBMessages()
+	}
+
+	async loadDBMessages(){
+		try{
+			const response  = await apiFetcher('/api/chat/messages/', {
+				method: 'GET'
+			})
+
+			if(response.ok){
+				let data = await response.json()
+				this.messages = data
+			}
+		}
+		catch(err){
+			console.error(err)
+		}
+
+		// const res = await fetch('http://127.0.0.1:8000/api/chat/messages/', {
+		// 	method: 'GET',
+		// 	credentials: 'include',
+		// 	headers: {
+		// 		'content-type': 'application/json',
+		// 		// 'Authorization': `Bearer ${sessionStorage.getItem('access')}`
+		// 	},
+		// })
+
+		// if(!res.ok){
+		// 	let data = await res.json().catch(()=> {})
+		// 	console.log(document.cookie)
+		// 	throw new Error("Failed to load messages")
+		// }
+		
+		// let data = await res.json()
+		// this.messages = data //.map((/** @type {{ role: any; content: any; }} */ msg) => ({
+		// // 	role: msg.role,
+		// // 	content: msg.content
+		// // }))
+		console.log("LOADDBMET", this.messages)
+	}
+
+	/** @param {string} text */
+	async send(text) {
+		console.log("1. Got here")
+		const content = text.trim();
+		if (!content || this.streaming) return;
+		this.error = null;
+		this.messages.push({ id: crypto.randomUUID(), role: 'user', content });
+		console.log("2. ", content)
+		await this.#generate();
+	}
+
+	/** Drop the last answer (if any) and ask again. Also used to retry after an error. */
+	async regenerate() {
+		if (this.streaming) return;
+		while (this.messages.at(-1)?.role === 'assistant') this.messages.pop();
+		if (!this.messages.length) return;
+		this.error = null;
+		await this.#generate();
+	}
+
+	/** Stop the current response. Whatever has streamed so far is kept. */
+	stop() {
+		this.#controller?.abort();
+	}
+
+	clear() {
+		this.stop();
+		this.messages = [];
+		this.error = null;
+	}
+
+	async #generate() {
+		const history = this.messages.map(({ role, content }) => ({ role, content }));
+
+		this.messages.push({ id: crypto.randomUUID(), role: 'assistant', content: '' });
+		// Read it back from the array so we hold the reactive proxy, not the raw object.
+		const reply = this.messages[this.messages.length - 1];
+
+		this.streaming = true;
+		this.#controller = new AbortController();
+
+		try {
+			console.log(this.#endpoint)
+			// const res = await apiFetcher(this.#endpoint, {
+			const res = await fetch("http://127.0.0.1:8000/api/chat/stream/", {
+				method: 'POST',
+				credentials: 'include',
+				headers: { 
+					'content-type': 'application/json',
+					// 'Authorization': `Bearer ${sessionStorage.getItem('access')}`
+				},
+				body: JSON.stringify({ messages: history }),
+				signal: this.#controller.signal
+			});
+
+			if (!res.ok || !res.body) {
+				throw new Error(
+					res.status === 401 ? 'Please sign in to continue.' : `Request failed (${res.status}).`
+				);
+			}
+
+			const reader = res.body.getReader();
+			const decoder = new TextDecoder();
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				reply.content += decoder.decode(value, { stream: true });
+			}
+		} catch (err) {
+			if (err?.name !== 'AbortError') {
+				this.error = err?.message || 'Something went wrong. Please try again.';
+			}
+		} finally {
+			this.streaming = false;
+			this.#controller = null;
+			// Nothing came back (error or instant stop): remove the empty placeholder.
+			if (!reply.content) this.messages = this.messages.filter((m) => m.id !== reply.id);
+		}
+	}
+}
+
+export const chatStore = new AIChatStore({endpoint: 'http://127.0.0.1:8000/api/chat/stream/'})
+
+
+
+AIChat.svelte file in lib dir:
+
+<script>
+	import { tick } from 'svelte';
+	import { chatStore } from './ai-chat.svelte.js';
+	import ChatMessage from './ChatMessage.svelte';
+	import Composer from './Composer.svelte';
+	import { onMount } from 'svelte'
+
+	// let chatStore = new AIChatStore()
+
+	onMount(async ()=>{
+		// await AIChatStore.loadDBMessages()
+		await chatStore.loadDBMessages()
+		console.log("LOADED DB MESSAGES", chatStore.messages)
+	})
+
+	let {
+		// store = new AIChatStore(),
+		store = chatStore,
+		title = 'S.A.M.E',
+		greeting = 'How can I help you today?',
+		suggestions = [
+			'Explain how async/await works',
+			'Help me write a polite follow-up email',
+			'Give me a 3-day workout plan',
+			'Summarize the pros and cons of Svelte'
+		]
+	} = $props();
+
+	console.log("AIChat", chatStore.messages)
+
+	/**
+     * @type {HTMLDivElement}
+     */
+	let scroller;
+	let stick = true;
+	let showJump = $state(false);
+
+	function onscroll() {
+		const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+		stick = gap < 80;
+		showJump = gap > 240;
+	}
+
+	function toBottom(behavior = 'smooth') {
+		scroller?.scrollTo({ top: scroller.scrollHeight, behavior });
+	}
+
+
+	// Follow the conversation, including while text streams in, unless the reader scrolled up.
+	$effect(() => {
+		const last = store.messages.at(-1);
+		void last?.content;
+		void store.messages.length;
+		if (last?.role === 'user') stick = true;
+		if (!stick) return;
+		tick().then(() => toBottom(store.streaming ? 'auto' : 'smooth'));
+	});
+
+	const lastIndex = $derived(store.messages.length - 1);
+</script>
+
+<div class="ai-chat">
+	<header>
+		<h1>{title}</h1>
+		{#if store.messages.length}
+			<button type="button" class="new" onclick={() => store.clear()}>New chat</button>
+		{/if}
+	</header>
+
+	<div class="scroller" bind:this={scroller} {onscroll}>
+		<div class="column">
+			{#if store.messages.length === 0}
+				<div class="empty">
+					<h2>{greeting}</h2>
+					<ul class="chips">
+						{#each suggestions as suggestion (suggestion)}
+							<li><button type="button" onclick={() => store.send(suggestion)}>{suggestion}</button></li>
+						{/each}
+					</ul>
+				</div>
+			{:else}
+				<div class="thread" role="log" aria-label="Conversation">
+					{#each store.messages as message, i (message.id)}
+						<ChatMessage
+							{message}
+							generating={store.streaming && i === lastIndex && message.role === 'assistant'}
+							canRegenerate={i === lastIndex && message.role === 'assistant'}
+							onregenerate={() => store.regenerate()}
+						/>
+					{/each}
+
+					{#if store.error}
+						<div class="error" role="alert">
+							<span>{store.error}</span>
+							<button type="button" onclick={() => store.regenerate()}>Try again</button>
+						</div>
+					{/if}
+				</div>
+			{/if}
+		</div>
+	</div>
+
+	<footer>
+		<div class="column">
+			{#if showJump}
+				<button type="button" class="jump" onclick={() => toBottom()} aria-label="Scroll to latest message">
+					<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+						<path d="M12 5v14m6.5-6.5L12 19l-6.5-6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+					</svg>
+				</button>
+			{/if}
+			<Composer onsend={(/** @type {any} */ text) => store.send(text)} onstop={() => store.stop()} streaming={store.streaming} />
+			<p class="note">AI can make mistakes. Check important information.</p>
+		</div>
+	</footer>
+</div>
+
+
+
+index.js file:
+
+export { default as AIChat } from './AIChat.svelte';
+export { AIChatStore } from './ai-chat.svelte.js';
+
+
+
+page.svelte file:
+
+<script>
+	import { onMount } from 'svelte'
+	import { _ApiFetcher } from './+page';
+	// import { AIChat, AIChatStore } from '$lib/ai-chat';
+    import { AIChat, AIChatStore } from '#lib/ai-chat/index.js';
+    import { browser } from '$app/env';
+
+	let username = $state("")
+	// const store = new AIChatStore({ endpoint: 'http://127.0.0.1:8000/api/chat/stream/' });
+
+	// onMount(async ()=>{
+	// 	// fetches the user's info onloading the page
+	// 	// if(!sessionStorage.getItem('access')){
+	// 	// 	window.location.href="/auth/login"
+	// 	// 	return
+	// 	// }
+
+	// 	const res = await _ApiFetcher("http://127.0.0.1:8000/auth/get_user_info/", {
+	// 		method: "GET",
+	// 		headers: {
+	// 			'Content-type': 'application/json',
+	// 			'Authorization': `Bearer ${sessionStorage.getItem("access")}`
+	// 		}
+	// 	})
+
+	// 	if(!res.ok){
+	// 		let data = await res.json()
+	// 		throw Error(data.error)
+	// 	}
+
+	// 	let data = await res.json()
+	// 	username = data.username
+
+	// 	// await store.loadDBMessages()
+	// })
+
+	let { data } = $props()
+	
+	const store = new AIChatStore({ endpoint: 'http://127.0.0.1:8000/api/chat/stream/' });
+	// const store = chatStore
+
+	onMount(async() =>{
+		if(browser){
+			// await store.loadDBMessages()
+		}
+	})
+
+</script>
+
+<svelte:head>
+	<title>S.A.M.E - Assistant</title>
+</svelte:head>
+
+<!-- <AIChat {store} title="S.A.M.E" greeting="Hello {username}, how can I help you today?" /> -->
+<AIChat {store} title="S.A.M.E" greeting="Welcome, {data.user.username.toUpperCase()}. How can i help you today?" />
+

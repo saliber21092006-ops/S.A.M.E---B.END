@@ -1,5 +1,6 @@
 """Tools to carry out database operations"""
 import traceback
+from django.utils import timezone
 
 from chat.models import Chat, Message
 from chat.serializers import MessageSerializer
@@ -31,3 +32,18 @@ class DBOperation:
                 "error": "An error occured"
             }
 
+    def update_chat_title(self, chat_id, new_title: str) -> str:
+        """Updates a chat conversation title with the provided chat id"""
+        if not new_title:
+            raise ValueError("A new title must be provided")
+
+        try:
+            chat = Chat.objects.get(id=chat_id, user=self.user)
+            if chat is not None:
+                chat.title = new_title
+                chat.updated_at = timezone.now()
+                chat.save()
+                return f"Successfully updated the chat title to '{new_title}'"
+        except Exception as e:
+            traceback.print_exc()
+            return f"Failed: {e}"

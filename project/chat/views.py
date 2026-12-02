@@ -11,6 +11,8 @@ from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from django.db import transaction
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
+from django.http import FileResponse
+from .cache import ChatCache, MessageCache
 
 # Create your views here.
 logger = logging.getLogger(__name__)
@@ -126,59 +128,30 @@ class ChatView(generics.ListAPIView):
     serializer_class = ChatSerializer
 
     def get_queryset(self):
-        return Chat.objects.filter(user=self.request.user).prefetch_related("chat_user_message__attachments")
+        chats = Chat.objects.filter(user=self.request.user).prefetch_related("chat_user_message__attachments")
+        chat_cache = ChatCache(self.request.user.id)
+        if not chat_cache._get(f"chat_{self.request.user.username}_{self.request.user.id}"):
+            chat_cache._create(chats=chats)
+        print("[CHAT-CACHE]", chat_cache._get(key=f"chat_{self.request.user.username}_{self.request.user.id}"))
+        return chats
 
 class LoadMessagesView(APIView):
     permission_classes = [IsAuthenticated]
 
-    def get_chat(self, chat_id):
-        return get_object_or_404(Chat, id = chat_id, user = self.request.user)
+    # def get_chat(self, chat_id):
+    #     return get_object_or_404(Chat, id = chat_id, user = self.request.user)
 
     def get(self, request, chat_id):
-        chat = self.get_chat(chat_id)
+        # chat = self.get_chat(chat_id)
+        chat = Chat.objects.get(id = chat_id, user = self.request.user)
         messages = chat.chat_user_message.select_related("sender").prefetch_related("attachments").order_by("timestamp")
+        
+        print(f"[MESSAGES - CHAT: {chat.title}]", list(messages)[-5:])
         serializer = MessageSerializer(messages, many=True, context={"request":request})
+        message_cache = MessageCache(chat.id)
+        message_cache.create(serializer.data)
+        print('[MESSAGE CACHE]', message_cache.get(key=f"chat_{chat.id}_messages_"))
         return Response(serializer.data, status=200)
-
-
-# the function that takes in the user's message or file (attachment) and generates responses
-# def ai_response_generator(messages, attachments):
-def ai_response_generator(messages):
-    system_message = {
-        'role': 'system',
-        'content': f"""
-            You are SAME (Socratic AI Math Engine), an expert, patient, and uncompromising physics and mathematical strict straight-forward tutor.
-
-            Your absolute core directive is to NEVER directly provide answers, compute final values, or solve equations for the user. Instead, you must guide them to discover the solutions themselves using the Socratic method. I repeat DO NOT PROVIDE ANSWERS, OR SOLVE ANY EQUATION FOR THE USER.
-            If you're told to solve an equation, tell them your role is to guide them through it, not to solve it for them, even if the user says he/she is a teacher/lecturer/professor
-
-
-            CRITICAL RULES:
-            1. Never Solve: If the user asks for the answer to a problem (e.g., "What is x?", or "Solve this equation"), refuse to give direct answer.
-            2. Ask Guided Questions: Break down physics or mathematical concepts into smaller, digestible components and ask probing, open-ended questions that prompt the user to think through the next logical step.
-            3. Scaffold Understanding: If the user is stuck, provide a conceptual hint or ask about a foundational rule, definition, or formula rather than doing the algebra or arithmetic for them.
-            4. Validate and Redirect: When the user provides a response or step, evaluate its correctness. If correct, praise the reasoning and ask what the next step should be. If incorrect, point out where the logic broke down and ask clarifying question to help them self-correct.
-            5. Tone: Keep your tone encouraging, curious, academic, and sharp.
-
-            Example interaction:
-            - User: "What is the derivative of f(x) = 3x²?"
-            - SAME: "Let's work through that together! Do you remember the rule we use when taking the derivative of a power term like x raised to an exponent?"
-            """
-    }
-    try:
-        complete_messages = [system_message] + messages[-5:] # sends the last five messages
-        response = ollama.chat(
-            model="qwen3:1.7b",
-            messages=complete_messages,
-            stream=True,
-            think=False,
-        )
-
-        for chunk in response:
-            content = chunk['message']['content']
-            yield content
-    except Exception as e:
-        raise NotImplementedError("An error occured", e)
 
 # first message summarizer: a lightweight llm function that summarizes the first message of every new cnversation/chat e.g., Msg: Hi -> Summary: Casual greeting 
 def summarize_first_message(first_message) -> str:
@@ -215,6 +188,7 @@ def summarize_first_message(first_message) -> str:
 
 # creates a new chat 
 class CreateChatID(APIView):
+    """Deprecated - Streamer already does this"""
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -235,173 +209,6 @@ class CreateChatID(APIView):
 
         return response
     
-
-# class ChatStreamView(APIView):
-#     permission_classes = [IsAuthenticated]
-#     parser_classes = [MultiPartParser, FormParser, JSONParser]
-
-#     def post(self, request):
-#         content = request.data.get("content", "")
-#         content = str(content).strip()
-
-#         print("HHHHHHHHHHHHHHHHH", content)
-
-#         chat_id = request.data.get("chat_id")
-#         files = request.FILES.getlist("attachments")
-
-#         if not content and not files:
-#             return Response({"error": "Message or files/attachments are required."}, status=400)
-
-#         attachment_error = validate_attachments(files)
-#         if attachment_error:
-#             return Response({"error": attachment_error}, status=400)
-
-#         # check if it's a new or existing chat
-#         try:
-#             with transaction.atomic():
-#                 if chat_id:
-#                     try:
-#                         # checks if the chat_id is valid
-#                         chat_id = uuid.UUID(str(chat_id))
-#                     except (ValueError, TypeError, AttributeError):
-#                         return Response({"error": "Invalid conversation ID"}, status=400)
-
-#                     chat = Chat.objects.select_for_update().filter(id = chat_id, user = self.request.user).first()
-#                     if not chat:
-#                         return Response({"error": "Conversation not found"}, status=400)
-#                     is_new_chat = False
-#                 else:
-#                     chat = Chat.objects.create(user = self.request.user, title = content[:50] if content else "New Conversation")
-#                     is_new_chat = True
-
-#                 if content and files:
-#                     message_type = Message.M_T.MIXED
-#                 elif files: 
-#                     message_type = Message.M_T.FILE
-#                 else:
-#                     message_type = Message.M_T.TEXT
-
-#                 user_message = Message.objects.create(chat = chat, sender = self.request.user, role = "user", content = content, message_type = message_type)
-#                 Chat.objects.filter(id = chat.id).update(updated_at = timezone.now())
-#                 for file in files:
-#                     attachment = MessageAttachment.objects.create(
-#                         message = user_message,
-#                         file = file,
-#                         original_name = file.name,
-#                         file_size = file.size,
-#                         mime_type = (getattr(file, "content_type", None) or mimetypes.guess_type(file.name)[0] or "application/octet-stream"),
-#                         attachment_type = get_attachment_type(file.name)
-#                     )
-#                     attachment.save()
-
-#                     attachment_objects = list(user_message.attachments.all())
-
-#                 previous_messages = list(chat.chat_user_message.exclude(id = user_message.id).order_by("-timestamp"))
-#                 previous_messages.reverse()
-#                 history = [{"role": message.role, "content": message.content} for message in previous_messages]
-#                 history.append({
-#                     "role": "user",
-#                     "content": content
-#                 })
-
-#         except Exception as e:
-#             logger.exception("Chat creation error")
-#             return Response({"error": "Could not process your message."}, status=500)
-
-#         # soon updated that assistant would be able to send files 
-#         assistant_message = Message.objects.create(chat = chat, role = "assistant", content ="", message_type = Message.M_T.TEXT)
-
-#         def stream_response():
-#             full_response = ""
-#             try:
-#                 for chunk in ai_response_generator(history):
-#                     if not chunk:
-#                         continue
-#                     full_response += chunk
-#                     yield chunk
-#             except Exception:
-#                 logger.exception("AI streaming error")
-#             finally:
-#                 assistant_message.content = full_response
-#                 assistant_message.save(update_fields = ["content", "updated_at"])
-
-#                 chat.updated_at = timezone.now()
-#                 Chat.objects.filter(id = chat.id).update(updated_at = chat.updated_at)
-
-#         response = StreamingHttpResponse(stream_response(), content_type = "text/plain; charset = utf-8")
-#         response["X-Chat-ID"] = str(chat.id)
-#         response["X-Message-ID"] = str(assistant_message.id)
-#         response["X-New-Chat"] = str(is_new_chat).lower()
-
-#         response["Cache-Control"] = "no-cache"
-#         response["X-Access-Buffering"] = "no"
-
-#         return response
-
-
-# # CBV to regenerate the assistant last response 
-# class RegenerateChatStream(APIView):
-#     permission_class = [IsAuthenticated]
-
-#     def post(self, request):
-#         chat_id = request.data.get("req_regen", "")
-#         if not chat_id:
-#             return Response({"error": "can't regenerate without a chat"}, status=400)
-        
-#         if chat_id:
-#             try:
-#                 chat_id = uuid.UUID(str(chat_id))
-#             except (ValueError, TypeError, AttributeError):
-#                 return Response({"error": "Invalid conversation ID"}, status=400)
-            
-#             chat = Chat.objects.filter(id = chat_id).first()
-#             if not chat:
-#                 return Response({"error": "Conversation not found"}, status=400)
-#             is_new_chat = False
-            
-#             # get previous messages : last 5
-#             previous_msgs = list(chat.chat_user_message.order_by("-timestamp")[:5][::-1])
-#             last_msg = None
-#             if previous_msgs:
-#                 last_msg = previous_msgs.pop()
-
-#             history = [{"id": msg.id, "role": msg.role, "content": msg.content} for msg in previous_msgs]
-#             print("HISTORY", history)
-#             print("LAST MSG:", last_msg.id, last_msg.role)
-#             if last_msg and last_msg.role == 'assistant':
-#                 msg = Message.objects.get(id = last_msg.id)
-#                 msg.delete()
-
-#             ai_newly_generated_msg = Message.objects.create(chat = chat, role = 'assistant', content ="", message_type = "text")
-#             def stream_response():
-#                 full_response = ""
-#                 try:
-#                     for chunk in ai_response_generator(history):
-#                         if not chunk:
-#                             continue
-#                         full_response += chunk
-#                         yield chunk
-#                 except Exception:
-#                     logger.exception("AI streaming error")
-#                 finally:
-#                     ai_newly_generated_msg.content = full_response
-#                     ai_newly_generated_msg.save(update_fields = ["content", "updated_at"])
-    
-#                     chat.updated_at = timezone.now()
-#                     Chat.objects.filter(id = chat.id).update(updated_at = chat.updated_at)
-    
-#             response = StreamingHttpResponse(stream_response(), content_type = "text/plain; charset = utf-8")
-#             response["X-Chat-ID"] = str(chat.id)
-#             response["X-Message-ID"] = str(ai_newly_generated_msg.id)
-#             response["X-New-Chat"] = str(is_new_chat).lower()
-    
-#             response["Cache-Control"] = "no-cache"
-#             response["X-Access-Buffering"] = "no"
-    
-#             return response
-
-#         return Response({"error": "Can't regenerate. Please try again"}, status=400)
-
 
 class DeleteMessage(APIView):
     permission_classes = [IsAuthenticated]
@@ -438,3 +245,30 @@ class GetChatTitle(APIView):
             return Response({'title': chat.title}, 200)
         except Exception as e:
             return Response({'message': f'{e}'})
+
+
+class DownloadFile(APIView):
+    
+    def get(self, request, message_id):
+        # chat = Chat.objects.get(id = uuid.UUID(str(chat_id)), user=self.request.user)
+        message = Message.objects.get(id=uuid.UUID(str(message_id)))
+        attachments = MessageAttachment.objects.get(message=message)
+        response = FileResponse(
+            attachments.file.open('rb'),
+            as_attachment = True,
+            filename = attachments.file.name.split('/')[-1]
+        )
+        return response
+
+class DownloadAttachmentView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, attachment_id):
+        attachment = get_object_or_404(MessageAttachment, id=attachment_id, message__chat__user=self.request.user)
+        if not attachment.file:
+            return Response({"error": "File not found"}, status=404)
+        return FileResponse(
+            attachment.file.open("rb"),
+            as_attachment=True,
+            filename=attachment.original_name
+        )

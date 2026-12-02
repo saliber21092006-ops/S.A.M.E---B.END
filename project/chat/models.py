@@ -2,6 +2,7 @@ from django.db import models
 from django.contrib.auth.models import User
 import uuid, os
 from django.core.validators import FileExtensionValidator
+from django.utils import timezone
 
 # Create your models here.
 class ChatModel(models.Model):
@@ -70,7 +71,8 @@ def attachment_upload_path(instance, filename):
     extension = os.path.splitext(filename)[1].lower()
 
     return (
-        f"chat_attachments/{instance.message.chat_id}/{instance.message.id}/{uuid.uuid4().hex}{extension}"
+        # f"chat_attachments/{instance.message.chat_id}/{instance.message.id}/{uuid.uuid4().hex}{extension}"
+        f"chat_attachments/{uuid.uuid4().hex}{extension}"
     )
 
 
@@ -86,6 +88,7 @@ class MessageAttachment(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     message = models.ForeignKey(Message, on_delete=models.CASCADE, related_name="attachments")
     file = models.FileField(
+        max_length=50,
         upload_to=attachment_upload_path,
         validators=[
             FileExtensionValidator(allowed_extensions=[
@@ -105,14 +108,16 @@ class MessageAttachment(models.Model):
         ]
     )
     original_name = models.CharField(max_length=250)
-    file_size = models.PositiveIntegerField(default=0)
+    # file_size = models.PositiveIntegerField(default=0)
+    size = models.PositiveIntegerField(default=0)
     mime_type = models.CharField(max_length=150, blank=True)
     attachment_type = models.CharField(max_length=20, choices=AttachmentType.choices, default=AttachmentType.OTHER)
+    uploaded_at = models.DateTimeField(default=timezone.now())
 
     def save(self, *args, **kwargs):
         if self.file:
-            self.file_size = self.file.size
-            super().save(*args, **kwargs)
+            self.size = self.file.size
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.original_name

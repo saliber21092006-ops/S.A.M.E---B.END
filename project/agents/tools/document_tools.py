@@ -7,14 +7,16 @@ import os
 import json
 from pathlib import Path
 from typing import Any
-import pandas as pd
+import pandas as pd 
 # from pypdf import PdfReader, PdfWriter
+import PyPDF2
 from PyPDF2 import PdfReader, PdfWriter
 from docx import Document as DocxDocument
 from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet
 from django.conf import settings
+import mimetypes, uuid
 
 def _read_document(file):
     if file.endswith('.pdf'):
@@ -146,7 +148,7 @@ def create_document(
     Returns a JSON payload with the file path and download URL for the frontend.
     """
     fmt = file_format.lower().lstrip(".")
-    safe_name = Path(filename).stem + f".{fmt}"
+    safe_name = (f"{Path(filename).stem}_{uuid.uuid4().hex[:8]}.{fmt}")
     output_path = EXPORT_DIR / safe_name
 
     try:
@@ -187,14 +189,16 @@ def create_document(
             output_path.write_text(str(content), encoding="utf-8")
 
         return json.dumps({
-            "status": "success",
+            "success": True,
             "filename": safe_name,
             "local_path": str(output_path.resolve()),
-            "download_url": f"/api/downloads/{safe_name}"
+            # "download_url": f"http://127.0.0.1:8000/api/agent/download/{safe_name}/"
+            "mime_type": mimetypes.guess_type(str(output_path)[0] or "application/octet-stream"),
+            "size": output_path.stat().st_size
         })
 
     except Exception as e:
-        return json.dumps({"status": "error", "message": str(e)})
+        return json.dumps({"success": False, "message": str(e)})
 
 
 def merge_pdfs(pdf_paths: list[str], output_filename: str) -> str:

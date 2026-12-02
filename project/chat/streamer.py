@@ -1,5 +1,6 @@
 from rest_framework.views import APIView
-from agents import (orchestrator, registry, planner, executor, llm, memory_manager)
+# from agents import (orchestrator, registry, planner, executor, llm, memory_manager)
+from agents import (llm, planner, executor, orchestrator, memory_manager)
 import os, mimetypes, uuid, logging, ollama
 from django.http import StreamingHttpResponse
 from .models import Chat, Message, MessageAttachment
@@ -10,110 +11,36 @@ from rest_framework.response import Response
 from django.utils import timezone
 from django.db import transaction
 from django.shortcuts import get_object_or_404
+from .cache import ChatCache
+from .services import save_ai_generated_file
 
-from agents import (llm, planner, executor, orchestrator, registry, memory_manager)
-from agents.tools import basic_math, web_scraper
+# from agents.tools import basic_math, web_scraper, search_and_scrape, fun_tools, document_tools
+from agents.tool_registrar import REGISTRAR
 
 
 logger = logging.getLogger(__name__)
 
 _llm = llm.Oll_LLM()
-_registry = registry.ToolRegistry()
+# _registry = registry.ToolRegistry()
+_registry = REGISTRAR
 _memory_manager = memory_manager.MemoryManager(llm=_llm)
 
-# ================== TOOL REGISTRATION ======================
-_registry.register(
-    name="add_numbers",
-    description="Adds two numbers",
-    parameters={
-        "type": "object",
-        "properties": {
-            "a": {"type": "number"},
-            "b": {"type": "number"}
-        },
-        "required": ["a", "b"],
-        "additionalProperties": False
-    },
-    function=basic_math.add_numbers
-)
-
-_registry.register(
-    name="multiply_numbers",
-    description="Multiplies two numbers",
-    parameters={
-        "type": "object",
-        "properties": {
-            "a": {"type": "number"},
-            "b": {"type": "number"}
-        },
-        "required": ["a", "b"],
-        "additionalProperties": False
-    },
-    function=basic_math.multiply_numbers
-)
-
-_registry.register(
-    name="divide_numbers",
-    description="Divides two numbers",
-    parameters={
-        "type": "object",
-        "properties": {
-            "a": {"type": "number"},
-            "b": {"type": "number"}
-        },
-        "required": ["a", "b"],
-        "additionalProperties": False
-    },
-    function=basic_math.divide_numbers
-)
-
-_registry.register(
-    name="search_and_scrape",
-    description="Searches the web for a query, scrapes the top results, and returns formatted context",
-    parameters={
-        "type": "object",
-        "properties": {
-            "query": {"type": "string"},
-            "num_results": {"type": "number"}
-        },
-        "required": ["query", "num_results"],
-        "additionalProperties": False
-    },
-    function=web_scraper.search_and_scrape
-)
-
-_registry.register(
-    name="scrape_url",
-    description="Fetches a webpage and extracts clean, readable text.",
-    parameters={
-        "type": "object",
-        "properties": {
-            "url": {"type": "string"},
-        },
-        "required": ["url"],
-        "additionalProperties": False
-    },
-    function=web_scraper.scrape_url
-)
-
-# ==================== TOOL REGISTRATION ======================
-
-MAX_FILE_SIZE = 10 * 1024 * 1024 # 10MB per file
+MAX_FILE_SIZE = 20 * 1024 * 1024 # 20MB per file
 MAX_FILES = 5
 
 ALLOWED_EXTENSIONS = {
     # Documents
-    "pdf", "doc", "docx", "odt", "ppt", "pptx", "xls", "xlsx", "csv", "rtf",
+    ".pdf", ".doc", ".docx", ".odt", ".ppt", ".pptx", ".xls", ".xlsx", ".csv", ".rtf",
     # Texts
-    "txt", "md", "json", "xml", "yaml", "yml", "log",
+    ".txt", ".md", ".json", ".xml", ".yaml", ".yml", ".log",
     # Codes 
-    "py", "js", "ts", "svelte", "html", "css", "scss", "jsx", "tsx", "java", "cpp", "c", "h", "cs", "php", "go", "rs", "sql", "sh",
+    ".py", ".js", ".ts", ".svelte", ".html", ".css", ".scss", ".jsx", ".tsx", ".java", ".cpp", ".c", ".h", ".cs", ".php", ".go", ".rs", ".sql", ".sh",
     # Images 
-    "png", "jpg", "jpeg", "gif", "webp", "svg",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
     # Audio 
-    "mp3", "wav", "ogg", "m4a",
+    ".mp3", ".wav", ".ogg", ".m4a",
     # Video 
-    "mov", "mp4", "webm"
+    ".mov", ".mp4", ".webm"
 }
 
 def get_attachment_type(filename):
@@ -139,12 +66,13 @@ def validate_attachments(files):
 
     for file in files:
         ext = os.path.splitext(file.name)[1].lower()
+        print('[FILE EXTENSION]', ext)
 
         if ext not in ALLOWED_EXTENSIONS:
             return f"Unsupported file type: {file.name}"
 
         if file.size > MAX_FILE_SIZE:
-            return f"{file.name} exceeds the 10MB limit"
+            return f"{file.name} exceeds the 20MB limit"
 
     return None
 
@@ -190,9 +118,13 @@ def ai_response_generator(messages):
 def summarize_first_message(first_message) -> str:
     system_prompt = """
         You are a chat title summarizer for Socratic AI Math Engine (SAME), a chat app. 
-        Your job is to summarize the message of a user in not more than 5 words.
+        Your job is to SUMMARIZE the message of a user in not more than 5 words. 
+        DO NOT ANSWER THE USER"S QUESTION. ONLY SUMMARIZE IN NOT MORE THAN 5 WORDS.
 
         Example:
+
+        User: Can you search the web?
+        You: Websearch request
 
         User: Hello!
         You: Casual greeting.  
@@ -225,6 +157,7 @@ class ChatStreamView(APIView):
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def post(self, request):
+        chat_cache = ChatCache(self.request.user.id)
         content = request.data.get("content", "")
         content = str(content).strip()
 
@@ -232,10 +165,10 @@ class ChatStreamView(APIView):
         _planner = planner.AgentPlanner(llm=_llm, registry=_registry)
         _agent = orchestrator.AgentOrchestrator(planner=_planner, executor=_executor, memory_manager=_memory_manager, max_steps=5)
 
-        print("[ALL CONTENT]", content)
-
         chat_id = request.data.get("chat_id")
         files = request.FILES.getlist("attachments")
+
+        print(f'[REQUEST] - CONTENT: {content}, FILES: {files}')
 
         if not content and not files:
             return Response({"error": "Message or files/attachments are required."}, status=400)
@@ -277,7 +210,7 @@ class ChatStreamView(APIView):
                         message = user_message,
                         file = file,
                         original_name = file.name,
-                        file_size = file.size,
+                        size = file.size,
                         mime_type = (getattr(file, "content_type", None) or mimetypes.guess_type(file.name)[0] or "application/octet-stream"),
                         attachment_type = get_attachment_type(file.name)
                     )
@@ -285,8 +218,9 @@ class ChatStreamView(APIView):
 
                     attachment_objects = list(user_message.attachments.all())
 
-                previous_messages = list(chat.chat_user_message.exclude(id = user_message.id).order_by("-timestamp"))
+                previous_messages = list(chat.chat_user_message.exclude(id = user_message.id).order_by("-timestamp"))[:5] # returns the last 5 messages
                 previous_messages.reverse()
+                print('[PREVIOUS MSGS]', previous_messages)
                 history = [{"role": message.role, "content": message.content} for message in previous_messages]
                 history.append({
                     "role": "user",
@@ -354,12 +288,33 @@ class ChatStreamView(APIView):
                     yield error_message
 
             finally:
-                # save the response or partial response if interrupted
-                assistant_message.content = full_response
-                assistant_message.save(update_fields = ["content", "updated_at"])
+                try:
+                    generated_files = _agent.generated_files
 
-                chat.updated_at = timezone.now()
-                Chat.objects.filter(id = chat.id).update(updated_at = chat.updated_at)
+                    with transaction.atomic():
+                        assistant_message.content = full_response
+                        if generated_files:
+                            assistant_message.message_type = (Message.M_T.MIXED if full_response else Message.M_T.FILE)
+                            assistant_message.save(update_fields=["content", "message_type", "updated_at"])
+
+                            for file_data in generated_files:
+                                try:
+                                    save_ai_generated_file(message=assistant_message, file_data=file_data)
+                                    print(f"[STREAMER] Saved generated file: {file_data['filename']}")
+                                except Exception:
+                                    logger.exception("Could not save generated attachment")
+
+                            chat.updated_at = timezone.now()
+                            Chat.objects.filter(id=chat.id, user=self.request.user).update(updated_at=chat.updated_at)
+                except Exception:
+                    logger.exception("Error saving assistant response and attachments")
+
+                # save the response or partial response if interrupted
+                # assistant_message.content = full_response
+                # assistant_message.save(update_fields = ["content", "updated_at"])
+
+                # chat.updated_at = timezone.now()
+                # Chat.objects.filter(id = chat.id).update(updated_at = chat.updated_at)
 
         response = StreamingHttpResponse(stream_response(), content_type = "text/plain; charset = utf-8")
         response["X-Chat-ID"] = str(chat.id)
