@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+
+Env variables
+.env
+.env.*
+!.env.example
+
+virt env
+venv/
+virt/
+.venv/
+.virt/
